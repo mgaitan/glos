@@ -56,7 +56,8 @@ configuration file or separate indexing command.
 ```text
 glos [OPTIONS] PATTERN [PATH ...]
 glos [OPTIONS] -e PATTERN ... [PATH ...]
-glos (--build | --check | --files) [OPTIONS] [PATH ...]
+glos (--build | --check | --files | --outline) [OPTIONS] [PATH ...]
+glos (--inspect | --read | --links | --backlinks) [OPTIONS] LOCATOR
 ```
 
 ```sh
@@ -81,8 +82,11 @@ glos --flavor gfm Linux fixtures/gfm
 | `-l`, `-c`, `-m N` | List matching paths, count matching lines per path, or stop after N matching lines per file. |
 | `-n` | Prefix conventional lines with numbers. Semantic output always gives the first hit line, and `-n` adds the other matching lines. |
 | `-A N`, `-B N`, `-C N` | Switch to conventional following, preceding or symmetric line context, even for zero. This bypasses scope and link expansion. |
+| `-A Nb`, `-B Np`, `-C Np` | Add neighboring blocks (`b`) or paragraphs (`p`) on the requested sides. Either suffix works with all three flags. |
+| `--kind KIND` | Restrict hits to selected block types. Repeat to accept any of them. |
 | `--scope` | Choose `auto`, `paragraph`, `section` or `document`. |
-| `--refs`, `--backrefs` | Include outgoing or incoming links, or both, one hop each. |
+| `--refs`, `--backrefs` | Include outgoing or incoming links, or both. |
+| `--depth N`, `--max-visits N` | Follow up to N hops (default 1) or cap the number of visits per workspace (default unlimited). |
 | `--flavor` | Use `myst` (default), `gfm` or `commonmark` for the entire workspace. |
 | `--json`, `--stats`, `--no-cache` | Write JSON Lines, report counters and timings on stderr, or bypass persistent state. |
 | `-h`, `-V` | Show help or the version. |
@@ -90,9 +94,62 @@ glos --flavor gfm Linux fixtures/gfm
 glos uses ripgrep's regex, matcher, searcher and ignore crates. It searches
 UTF-8 Markdown files in sorted path order. Searches are line-oriented and
 case-sensitive by default. A pattern like `Android` will miss `And**roi**d`.
-Only the options above and their long names in `--help` are supported.
+Run `glos --help` for the complete list of options.
 Input comes from paths even in a pipeline. Counts always include paths.
 The default output is Markdown and the JSON protocol is specific to glos.
+
+### Navigate without a search pattern
+
+`--outline` prints the heading tree of each file in source order. Point it at
+a directory to see all its documents, or use `-g` to narrow the list. Add
+`-n` for source lines. Indentation follows the actual parents even when an
+author jumps from H1 to H3.
+
+```console
+$ glos --outline -n docs/example/
+docs/example/mobile.md
+  Installation (L1)
+    Mobile devices (L3)
+      Requirements (L5)
+      Uninstallation (L16)
+docs/example/security.md
+  Special permissions (L2)
+```
+
+Use a file path, a fragment, a single line or an inclusive line range as a
+locator. Each of the following commands takes one locator.
+
+```sh
+glos --inspect docs/example/mobile.md#requirements
+glos --read docs/example/mobile.md:11
+glos --read docs/example/mobile.md:9-12
+glos --read docs/example/security.md#device-access
+glos --links docs/example/mobile.md
+glos --backlinks docs/example/security.md#special-permissions
+```
+
+- `--inspect` reports the kind, source bounds, heading path and link counts.
+  For a fragment it also lists the labels and slug attached to its block.
+- `--read` prints the source location followed by the original Markdown.
+  A heading selects the entire section including descendants. An explicit
+  label selects the block it names. Line locators return exactly those lines.
+- `--links` lists references starting in the selected source, including
+  footnotes, missing targets, ambiguous references and external URLs.
+- `--backlinks` lists resolved references to a document or any of its targets.
+  A fragment restricts this to the exact block and its aliases. A line range
+  selects targets whose label or block starts in those lines. Each result
+  shows the original reference and its destination.
+
+Locators use the file's parent as the workspace root. Links outside that root
+are unavailable. If the full argument names an existing file, it takes
+precedence over interpreting `#` or `:` as a separator.
+
+With `--json`, each heading has a `title`, original `level`, generated `anchor`,
+`breadcrumbs`, `path` and `line`. Read and inspection records carry an inclusive
+`line` and `end_line` and a half-open `start_byte` and `end_byte`. Link records
+locate the source reference and include its `status` and resolved `destination`
+when available. An empty outline or link listing exits with 1. Invalid ranges,
+unknown fragments and ambiguous locators exit with 2.
 
 ### Reading units
 
@@ -109,6 +166,44 @@ The default output is Markdown and the JSON protocol is specific to glos.
 - Footnotes work in both directions. A paragraph brings its definition and
   a definition brings the blocks citing it. Shared definitions appear once.
   Matching rows in one table and overlapping source ranges are merged.
+
+### Neighboring paragraphs and blocks
+
+```sh
+glos -C 2p 'Storage access' docs/example/
+glos -B 1p -A 2b 'Devices must' fixtures/myst/mobile.md
+glos -C 1b 'Administrador' fixtures/myst/guide.md
+```
+
+Use `p` for complete paragraphs, skipping other blocks, or `b` for complete
+blocks, including tables, fenced code, directives and individual outer list
+items. Blank lines and standalone labels do not count. Both stop at headings.
+The usual heading introduction, table headers and footnote associations stay
+available. Shared fragments appear once. Source locations still point at hits.
+
+`-C` sets both sides. An explicit `-A` or `-B` overrides that side. You can mix
+`p` and `b`, but mixing semantic and numeric line windows is an error. `-C0`
+selects line mode and `-C0p` keeps semantic output. Wider `section` and
+`document` scopes already include their surrounding blocks and take precedence.
+
+### Filter by block type
+
+```sh
+glos android docs/ --kind table
+glos 'permissions' fixtures/myst/ --kind paragraph --kind heading
+glos 'Administrador' fixtures/myst/ --kind warning
+```
+
+`--kind` matches the containing block in the selected Markdown profile.
+Choose `paragraph`, `heading`, `table`, `code`, `footnote` or `warning`.
+A footnote means its definition. An inline citation belongs to its containing
+block. Code includes MyST code directives. Warnings include MyST warning
+directives and GFM warning alerts. Nested content uses the outer block kind.
+
+The filter applies before file lists, counts, per-file limits and context
+selection. A matching table row still brings its headers, a paragraph can
+bring its notes and `--refs` can retrieve any linked kind. Only eligible
+occurrences contribute to `matches`, even in numeric line mode.
 
 ### Links and workspace boundaries
 
@@ -129,8 +224,28 @@ skips symlinks, `.git` and `.glos_cache`. A symlink supplied directly is rejecte
 other paragraphs in that section. It emits the citing block and the destination
 section, labeled block or whole linked document. `--backrefs` includes blocks
 linking to the hit's block, its immediate heading or its document. Before the
-first heading, outgoing links come from the preamble. Wider output scopes do
-not create new traversal starting points. Cycles stop after one hop.
+first heading, outgoing links come from the preamble. Each hit starts traversal independently of its
+output scope or additional neighboring blocks.
+
+#### Follow more than one link
+
+```sh
+glos 'Storage access' docs/ --backrefs --depth 2
+glos 'Requirements' fixtures/myst/ --refs --depth 3 --max-visits 20
+```
+
+The default depth is one. Each further hop follows links inside the retrieved
+destination (including subsections), or looks up callers of a citing block,
+its section and its file. With both flags the directions stay independent.
+Cycles terminate and aliases of the same block share a destination.
+Footnotes are local context and consume no visits.
+
+`--max-visits` counts distinct outgoing destinations and incoming citing
+blocks per workspace. Nearest hops have priority, then outgoing links before
+incoming links at the same distance. Output retains the usual source order
+with direct matches first. A related record's `via` points to the adjacent
+hop. Setting either limit to zero disables traversal. Both options require
+`--refs` or `--backrefs` and leave filesystem recursion unchanged.
 
 MyST labels such as `(access)=` name the next block. They are workspace-wide
 for {ref} roles, including titled roles. A {doc} role resolves a relative

@@ -1,7 +1,9 @@
 mod render;
 use anyhow::{Context, Result, ensure};
 use clap::{ArgGroup, Parser};
-use glos::{Case, Expansion, Flavor, Options, Query, Scope, Workspace};
+use glos::{
+    Case, ContextSize, Expansion, Flavor, Options, Query, Scope, SearchKind, Selector, Workspace,
+};
 use ignore::overrides::OverrideBuilder;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,11 +15,27 @@ use std::{
 
 /// Search Markdown and retrieve the surrounding structure.
 #[derive(Parser)]
-#[command(version, override_usage="glos [OPTIONS] PATTERN [PATH ...]\n       glos [OPTIONS] -e PATTERN ... [PATH ...]\n       glos (--build | --check | --files) [OPTIONS] [PATH ...]",
-    group=ArgGroup::new("operation").args(["build","check","files"]).conflicts_with("regexp"),
-    args_override_self=true)]
+#[command(
+    version,
+    override_usage = "glos [OPTIONS] PATTERN [PATH ...]
+       glos [OPTIONS] -e PATTERN ... [PATH ...]
+       glos (--build | --check | --files | --outline) [OPTIONS] [PATH ...]
+       glos (--inspect | --read | --links | --backlinks) [OPTIONS] LOCATOR",
+    group = ArgGroup::new("operation")
+        .args(["build", "check", "files", "outline", "inspect", "read", "links", "backlinks"])
+        .conflicts_with("regexp"),
+    group = ArgGroup::new("traversal").args(["refs", "backrefs"]).multiple(true),
+    group = ArgGroup::new("navigation")
+        .args(["outline", "inspect", "read", "links", "backlinks"])
+        .conflicts_with_all([
+            "files_with_matches", "count", "max_count", "context", "after_context",
+            "before_context", "scope", "refs", "backrefs", "ignore_case", "case_sensitive",
+            "smart_case", "fixed_strings", "word_regexp",
+        ]),
+    args_override_self = true
+)]
 struct Args {
-    /// Regular expression, then paths. With -e or administrative flags, all are paths.
+    /// Pattern and paths, paths with -e or --outline, or a file, file#anchor or file:N-M locator.
     #[arg(value_name = "PATTERN_OR_PATH")]
     args: Vec<String>,
     /// Add a search pattern (repeatable).
@@ -53,18 +71,33 @@ struct Args {
     /// Maximum matching lines per file.
     #[arg(short = 'm', long, value_name = "N")]
     max_count: Option<u64>,
-    /// Switch to line mode with N lines on either side.
+    /// Show N lines, Np paragraphs or Nb blocks on either side.
     #[arg(short = 'C', long, value_name = "N")]
-    context: Option<usize>,
-    /// Switch to line mode with N following lines.
+    context: Option<ContextSize>,
+    /// Show N lines, Np paragraphs or Nb blocks after each hit.
     #[arg(short = 'A', long, value_name = "N")]
-    after_context: Option<usize>,
-    /// Switch to line mode with N preceding lines.
+    after_context: Option<ContextSize>,
+    /// Show N lines, Np paragraphs or Nb blocks before each hit.
     #[arg(short = 'B', long, value_name = "N")]
-    before_context: Option<usize>,
+    before_context: Option<ContextSize>,
     /// List searchable files.
     #[arg(long)]
     files: bool,
+    /// List each document's heading tree. Add -n for source lines.
+    #[arg(long)]
+    outline: bool,
+    /// Show source bounds, heading path, anchors and link counts for a locator.
+    #[arg(long, conflicts_with = "glob")]
+    inspect: bool,
+    /// Read a document, fragment, line or inclusive line range.
+    #[arg(long, conflicts_with = "glob")]
+    read: bool,
+    /// List references originating at a locator, including unresolved links.
+    #[arg(long, conflicts_with = "glob")]
+    links: bool,
+    /// List references pointing to a locator.
+    #[arg(long, conflicts_with = "glob")]
+    backlinks: bool,
     /// Emit JSON Lines.
     #[arg(long)]
     json: bool,
@@ -77,15 +110,24 @@ struct Args {
     /// Disable ignore rules.
     #[arg(long)]
     no_ignore: bool,
+    /// Restrict hits to paragraph, heading, table, code, footnote or warning (repeatable).
+    #[arg(long, conflicts_with = "operation", value_name = "KIND")]
+    kind: Vec<SearchKind>,
     /// Select the reading unit.
     #[arg(long,default_value="auto",value_parser=["auto","paragraph","section","document"])]
     scope: String,
-    /// Follow direct links from each matching section.
+    /// Follow links from each matching section.
     #[arg(long)]
     refs: bool,
     /// Include blocks linking to a matched block, section or document.
     #[arg(long)]
     backrefs: bool,
+    /// Maximum link hops for --refs or --backrefs (default 1).
+    #[arg(long, requires = "traversal", value_name = "N")]
+    depth: Option<usize>,
+    /// Limit linked destinations and citing blocks per workspace.
+    #[arg(long, requires = "traversal", value_name = "N")]
+    max_visits: Option<usize>,
     /// Select a Markdown profile.
     #[arg(long,default_value="myst",value_parser=["myst","commonmark","gfm"])]
     flavor: String,
@@ -133,14 +175,52 @@ fn roots(paths: &[String]) -> Result<BTreeMap<PathBuf, Selection>> {
     Ok(roots)
 }
 
+fn split_locator(value: &str) -> Result<(&str, Selector<'_>)> {
+    // An existing filename can itself contain '#' or ':'.
+    if Path::new(value).symlink_metadata().is_ok() {
+        return Ok((value, Selector::Document));
+    }
+    if let Some((path, range)) = value.rsplit_once(':')
+        && !range.contains(['/', '\\', '#'])
+        && (!path.contains('#') || Path::new(path).is_file())
+    {
+        let (a, b) = range.split_once('-').unwrap_or((range, range));
+        let parse = |s: &str| {
+            s.parse::<usize>()
+                .with_context(|| format!("invalid line range in {value}"))
+        };
+        return Ok((
+            path,
+            Selector::Lines {
+                first: parse(a)?,
+                last: parse(b)?,
+            },
+        ));
+    }
+    if let Some((path, name)) = value.rsplit_once('#')
+        && !name.contains(['/', '\\'])
+    {
+        ensure!(!name.is_empty(), "empty fragment in {value}");
+        return Ok((path, Selector::Fragment(name)));
+    }
+    Ok((value, Selector::Document))
+}
+
 fn run(mut args: Args) -> Result<bool> {
     let started = Instant::now();
-    let mode = args.files || args.check || args.build;
-    let line_mode = args
-        .context
-        .or(args.after_context)
-        .or(args.before_context)
-        .is_some();
+    let located = args.inspect || args.read || args.links || args.backlinks;
+    let mode = args.files || args.check || args.build || args.outline || located;
+    let before = args.before_context.or(args.context).unwrap_or_default();
+    let after = args.after_context.or(args.context).unwrap_or_default();
+    let line_mode =
+        matches!(before, ContextSize::Lines(_)) || matches!(after, ContextSize::Lines(_));
+    ensure!(
+        !line_mode
+            || [before, after]
+                .iter()
+                .all(|s| matches!(s, ContextSize::None | ContextSize::Lines(_))),
+        "cannot mix line context with paragraph or block context"
+    );
     let case = if args.ignore_case {
         Case::Insensitive
     } else if args.smart_case {
@@ -171,13 +251,27 @@ fn run(mut args: Args) -> Result<bool> {
         }
         let mut q = Query::new(&args.regexp, case, args.fixed_strings, args.word_regexp)?;
         q.limit = args.max_count;
+        q.kinds = std::mem::take(&mut args.kind);
         if line_mode && !args.count && !args.files_with_matches {
-            q.before = args.before_context.or(args.context).unwrap_or(0);
-            q.after = args.after_context.or(args.context).unwrap_or(0);
+            q.before = before.lines();
+            q.after = after.lines();
         }
         Some(q)
     };
-    let roots = roots(&args.args)?;
+    let (roots, selector) = if located {
+        let [value] = args.args.as_slice() else {
+            anyhow::bail!("expected one locator: FILE, FILE#ANCHOR, FILE:N or FILE:N-M")
+        };
+        let (path, selector) = split_locator(value)?;
+        let roots = roots(&[path.to_owned()])?;
+        ensure!(
+            roots.values().all(|s| !s.all),
+            "expected a file locator, got {value}"
+        );
+        (roots, Some(selector))
+    } else {
+        (roots(&args.args)?, None)
+    };
     let single = roots.len() == 1 && roots.values().all(|s| !s.all && s.files.len() == 1);
     let multiple = roots.len() > 1;
     let mut success = args.build || args.check;
@@ -229,6 +323,39 @@ fn run(mut args: Args) -> Result<bool> {
                 render::file(&mut out, &display(p), None, args.json)?;
                 success = true;
             }
+        } else if args.outline || located {
+            let now = Instant::now();
+            if let Some(selector) = selector {
+                let name = selection.files.first().expect("one locator");
+                let loc = workspace
+                    .locate(name, selector)
+                    .with_context(|| args.args[0].clone())?;
+                if args.links || args.backlinks {
+                    let links = if args.links {
+                        loc.links()
+                    } else {
+                        loc.backlinks()
+                    };
+                    n_contexts = links.len();
+                    for link in links {
+                        render::link(&mut out, link, display, &args)?;
+                    }
+                } else {
+                    render::location(&mut out, &loc, display, &args)?;
+                    n_contexts = 1;
+                }
+            } else {
+                let mut previous = None;
+                for heading in workspace.outline(include) {
+                    let path = heading.path;
+                    render::heading(&mut out, heading, display, previous != Some(path), &args)?;
+                    previous = Some(path);
+                    n_contexts += 1;
+                }
+            }
+            success |= n_contexts > 0;
+            out.flush()?;
+            rendering = now.elapsed();
         } else if let Some(q) = &query {
             let now = Instant::now();
             let lines = workspace.search(q, include)?;
@@ -241,8 +368,12 @@ fn run(mut args: Args) -> Result<bool> {
                     &lines,
                     scope,
                     Expansion {
+                        before,
+                        after,
                         refs: args.refs,
                         backrefs: args.backrefs,
+                        depth: args.depth,
+                        max_visits: args.max_visits,
                     },
                 )
             };
@@ -271,7 +402,7 @@ fn run(mut args: Args) -> Result<bool> {
         if args.stats {
             let s = &workspace.stats;
             eprintln!(
-                "Workspace {}\n  Documents {}  Parsed {}  Reused {}\n  Targets {}  References {}  Unresolved {}  Graph runs {}\nSearch\n  Matches {n_matches}  Contexts {n_contexts}\nTiming (ms)",
+                "Workspace {}\n  Documents {}  Parsed {}  Reused {}\n  Targets {}  References {}  Unresolved {}  Graph runs {}",
                 root.display(),
                 s.documents,
                 s.parsed,
@@ -281,6 +412,12 @@ fn run(mut args: Args) -> Result<bool> {
                 s.unresolved,
                 s.graph_runs
             );
+            if args.outline || located {
+                eprintln!("Navigation\n  Records {n_contexts}");
+            } else if query.is_some() {
+                eprintln!("Search\n  Matches {n_matches}  Contexts {n_contexts}");
+            }
+            eprintln!("Timing (ms)");
             for (key, value) in [
                 ("Discovery", s.discovery),
                 ("Restore", s.restore),

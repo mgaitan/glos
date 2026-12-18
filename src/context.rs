@@ -1,3 +1,5 @@
+mod traversal;
+
 use crate::{
     SearchLine, Span, Workspace,
     graph::{DocId, Resolution, Target},
@@ -14,10 +16,65 @@ pub enum Scope {
     Document,
 }
 
+/// A numeric window uses grep's line mode. Structural windows select whole units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ContextSize {
+    #[default]
+    None,
+    Lines(usize),
+    Paragraphs(usize),
+    Blocks(usize),
+}
+
+impl std::str::FromStr for ContextSize {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (digits, unit): (_, fn(usize) -> Self) = if let Some(n) = value.strip_suffix('p') {
+            (n, Self::Paragraphs)
+        } else if let Some(n) = value.strip_suffix('b') {
+            (n, Self::Blocks)
+        } else {
+            (value, Self::Lines)
+        };
+        digits
+            .parse()
+            .map(unit)
+            .map_err(|_| "expected N lines, Np paragraphs or Nb blocks")
+    }
+}
+
+impl ContextSize {
+    pub fn lines(self) -> usize {
+        if let Self::Lines(n) = self { n } else { 0 }
+    }
+
+    fn neighbors<'a>(
+        self,
+        blocks: impl Iterator<Item = &'a crate::parser::Block>,
+    ) -> impl Iterator<Item = Span> {
+        let count = match self {
+            Self::Paragraphs(n) | Self::Blocks(n) => n,
+            _ => 0,
+        };
+        blocks
+            .take_while(|b| !matches!(b.kind, Kind::Heading { .. }))
+            .filter(move |b| match self {
+                Self::Paragraphs(_) => matches!(b.kind, Kind::Paragraph),
+                _ => !matches!(b.kind, Kind::Blank | Kind::Label),
+            })
+            .take(count)
+            .map(|b| b.span)
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct Expansion {
+    pub before: ContextSize,
+    pub after: ContextSize,
     pub refs: bool,
     pub backrefs: bool,
+    pub depth: Option<usize>,
+    pub max_visits: Option<usize>,
 }
 
 /// One merged reading unit. Byte offsets are relative to the original document.
@@ -72,28 +129,17 @@ impl Window {
         let block = &f.blocks[id.0];
         let section = f.section(id);
         let mut span = block.span;
-        let kind = match block.kind {
-            Kind::Heading { .. } => {
-                if scope == Scope::Auto
-                    && let Some(next) = f.blocks[id.0 + 1..]
-                        .iter()
-                        .find(|b| !matches!(b.kind, Kind::Blank))
-                    && next.parent == Some(id)
-                    && matches!(next.kind, Kind::Paragraph)
-                {
-                    span.end = next.span.end;
-                }
-                "heading"
-            }
-            Kind::Paragraph => "paragraph",
-            Kind::Table(_) => "table_row",
-            Kind::Code => "code_block",
-            Kind::Directive => "directive",
-            Kind::Footnote => "footnote",
-            Kind::Label => "target",
-            Kind::Item => "list_item",
-            Kind::Blank | Kind::Other => "block",
-        };
+        let kind = block.kind.name();
+        if matches!(block.kind, Kind::Heading { .. })
+            && scope == Scope::Auto
+            && let Some(next) = f.blocks[id.0 + 1..]
+                .iter()
+                .find(|b| !matches!(b.kind, Kind::Blank))
+            && next.parent == Some(id)
+            && matches!(next.kind, Kind::Paragraph)
+        {
+            span.end = next.span.end;
+        }
         Self {
             doc,
             span,
@@ -163,7 +209,6 @@ impl Workspace {
         expand: Expansion,
     ) -> Vec<Context<'a>> {
         let mut windows = vec![];
-        let mut sections = BTreeSet::new();
         let mut addresses = BTreeSet::new();
         for line in lines {
             let doc = line.doc;
@@ -196,104 +241,25 @@ impl Workspace {
                         }
                         unit
                     }
-                    _ => Window::natural(doc, f, id, pos, scope),
+                    // A label is physically before the block it names. Start
+                    // structural navigation at that block and keep the hit below.
+                    _ => Window::natural(doc, f, id, pos.max(f.blocks[id.0].span.start), scope),
                 };
                 w.span.start = w.span.start.min(start);
                 w.hits.push(hit);
                 windows.push(w);
-                sections.insert((doc, section));
-                addresses.insert((doc, id));
-                if let Some(s) = section {
-                    addresses.insert((doc, s));
+                if expand.refs || expand.backrefs {
+                    addresses.insert((doc, id));
                 }
             }
         }
-        let docs = sections.iter().map(|p| p.0).collect::<BTreeSet<_>>();
-        if expand.refs {
-            for doc in &docs {
-                let f = self.facts(doc.0);
-                for (idx, r) in f.refs.iter().enumerate() {
-                    if r.key.0 == Relation::Note || !sections.contains(&(*doc, f.section(r.block)))
-                    {
-                        continue;
-                    }
-                    let Resolution::Resolved(t) = self.graph().forward[doc.0][idx] else {
-                        continue;
-                    };
-                    let line = f.line(r.span.start);
-                    windows.push(
-                        Window::natural(*doc, f, r.block, r.span.start, Scope::Paragraph).related(
-                            "reference_source",
-                            *doc,
-                            line,
-                        ),
-                    );
-                    let other = self.facts(t.doc.0);
-                    let block = t.definition.map(|j| other.defs[j].block);
-                    let mut w = if let Some(id) = block
-                        && !matches!(other.blocks[id.0].kind, Kind::Heading { .. })
-                    {
-                        Window::natural(
-                            t.doc,
-                            other,
-                            id,
-                            other.blocks[id.0].span.start,
-                            Scope::Paragraph,
-                        )
-                    } else {
-                        Window::whole(t.doc, other, block, self.text(t.doc.0).len())
-                    };
-                    // An explicit table target denotes the whole table, not a hit in its header.
-                    if w.kind == "table_row" {
-                        w.kind = "table";
-                    }
-                    windows.push(w.related("reference", *doc, line));
-                }
-            }
+        if !addresses.is_empty() {
+            self.traverse(&addresses, expand, &mut windows);
         }
-        if expand.backrefs {
-            for doc in docs {
-                let f = self.facts(doc.0);
-                let defs = f
-                    .defs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| {
-                        addresses.contains(&(doc, d.block))
-                            || addresses.contains(&(doc, f.at(d.span.start).unwrap_or(d.block)))
-                    })
-                    .map(|(j, _)| Some(j));
-                for definition in std::iter::once(None).chain(defs) {
-                    let t = Target { doc, definition };
-                    let target_line =
-                        definition.map_or(1, |j| f.line(f.blocks[f.defs[j].block.0].span.start));
-                    for &(src, idx) in self.graph().incoming.get(&t).into_iter().flatten() {
-                        let origin = self.facts(src.0);
-                        let r = &origin.refs[idx];
-                        if r.key.0 != Relation::Note {
-                            windows.push(
-                                Window::natural(
-                                    src,
-                                    origin,
-                                    r.block,
-                                    r.span.start,
-                                    Scope::Paragraph,
-                                )
-                                .related(
-                                    "backreference",
-                                    doc,
-                                    target_line,
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        self.fragments(merge(windows), scope)
+        self.fragments(merge(windows), scope, expand)
     }
 
-    fn fragments(&self, windows: Vec<Window>, scope: Scope) -> Vec<Context<'_>> {
+    fn fragments(&self, windows: Vec<Window>, scope: Scope, expand: Expansion) -> Vec<Context<'_>> {
         let mut contexts = vec![];
         let mut covered = BTreeMap::new();
         for w in &windows {
@@ -303,6 +269,13 @@ impl Workspace {
         for mut w in windows {
             let doc = w.doc;
             let f = self.facts(doc.0);
+            let mut available = |span: Span| {
+                covered
+                    .range((doc, 0)..=(doc, span.start))
+                    .next_back()
+                    .is_none_or(|(_, end)| *end <= span.start)
+                    && added.insert((doc, span))
+            };
             let mut fragments = vec![w.span];
             let mut table_rows = 0..0;
             if w.kind == "table_row"
@@ -330,14 +303,36 @@ impl Workspace {
                         .find(|b| !matches!(b.kind, Kind::Blank))
                     && matches!(intro.kind, Kind::Paragraph)
                     && intro.span.slice(self.text(doc.0)).trim_end().ends_with(':')
-                    && covered
-                        .range((doc, 0)..=(doc, intro.span.start))
-                        .next_back()
-                        .is_none_or(|(_, end)| *end <= intro.span.start)
+                    && available(intro.span)
                 {
                     fragments.insert(0, intro.span);
                     table_rows = 1..fragments.len();
                 }
+            }
+            if !w.hits.is_empty()
+                && matches!(scope, Scope::Auto | Scope::Paragraph)
+                && (expand.before != ContextSize::None || expand.after != ContextSize::None)
+                && let Some(id) = w.points.iter().max().and_then(|&pos| f.at(pos))
+            {
+                // Count an automatic heading introduction or table caption only once.
+                let first = f.at(w.span.start).unwrap_or(id);
+                if w.kind != "heading" {
+                    let mut before: Vec<_> = expand
+                        .before
+                        .neighbors(f.blocks[..first.0].iter().rev())
+                        .filter(|s| available(*s))
+                        .collect();
+                    before.reverse();
+                    table_rows.start += before.len();
+                    table_rows.end += before.len();
+                    fragments.splice(0..0, before);
+                }
+                fragments.extend(
+                    expand
+                        .after
+                        .neighbors(f.blocks[id.0 + 1..].iter())
+                        .filter(|s| available(*s)),
+                );
             }
             let mut notes = BTreeSet::new();
             for span in &fragments {
@@ -376,17 +371,7 @@ impl Workspace {
                     }
                 }
             }
-            for span in notes {
-                if covered
-                    .range((doc, 0)..=(doc, span.start))
-                    .next_back()
-                    .is_some_and(|(_, end)| *end > span.start)
-                    || !added.insert((doc, span))
-                {
-                    continue;
-                }
-                fragments.push(span);
-            }
+            fragments.extend(notes.into_iter().filter(|s| available(*s)));
             w.hits.sort();
             let line = f.line(w.hits.first().map_or_else(
                 || w.points.first().copied().unwrap_or(w.span.start),

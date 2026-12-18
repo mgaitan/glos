@@ -11,7 +11,7 @@ use std::{
 
 pub const DIR: &str = ".glos_cache";
 const SCHEMA: &str = concat!(
-    "facts-2/glos-",
+    "facts-4/glos-",
     env!("CARGO_PKG_VERSION"),
     "/panache-0.38.0"
 );
@@ -114,7 +114,7 @@ pub fn valid(f: &Facts, text: &str) -> bool {
         .all(|pair| pair[0].span.start <= pair[1].span.start)
         && f.defs
             .windows(2)
-            .all(|pair| pair[0].span.start <= pair[1].span.start)
+            .all(|pair| pair[0].span.start <= pair[1].span.start && pair[0].block <= pair[1].block)
         && f.lines.first() == Some(&0)
         && f.lines.windows(2).all(|w| {
             w[0] < w[1] && text.is_char_boundary(w[1]) && text.as_bytes()[w[1] - 1] == b'\n'

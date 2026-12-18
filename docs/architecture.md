@@ -56,10 +56,12 @@ flowchart TD
    Search, listing, checking and explicit builds use this same path.
 4. `search.rs` passes original source slices through `grep-searcher` and
    `grep-regex`. A sink uses absolute line offsets and `grep-matcher` to
-   recover every occurrence. Line limits and conventional numeric context
-   belong to the searcher. Search filters never remove symbols from the graph.
+   recover every occurrence. By default the searcher handles line limits
+   and numeric context. With `--kind`, the sink checks each occurrence against
+   its outer block before counting the line. The line index then supplies
+   numeric windows around accepted hits. Filters never remove graph symbols.
 5. `context.rs` locates a block by binary search, selects a natural unit,
-   applies at most one graph hop and merges overlapping intervals per document.
+   expands requested links and merges overlapping intervals per document.
    Table rows are selected by position, with header and separator retained.
    Footnote associations use the forward and inverse indexes. Shared fragments
    are emitted once by source identity. `render.rs` writes Markdown or JSON
@@ -90,6 +92,8 @@ A heading stack records parents and closes sections at the next equal or
 higher rank. Boundary labels belong to the following block. A heading has a
 short block span and a longer section extent. Children, including subsections,
 are in source order. Top-level list items preserve nested content as one unit.
+Heading titles use Panache's visible anchor text with emoji substitution
+disabled so link destinations stay out of both titles and slugs.
 
 The document graph uses separate namespaces for global MyST labels, local
 labels, generated anchors and footnotes. A document target has no definition
@@ -100,6 +104,59 @@ originating block. Repeated headings receive numbered slugs. Ambiguous
 lookups preserve every candidate and produce no arbitrary backlinks.
 The reverse map contains only resolved edges. Unsupported and external
 destinations remain distinct from missing ones.
+
+## Context selection and traversal
+
+For `-A`, `-B` and `-C`, the suffix determines whether to walk the ordered
+blocks or use line context. Paragraph windows skip non-prose blocks. Block
+windows skip blank lines and labels. Both stop at heading boundaries. The
+selector reserves direct windows before adding neighbors and footnotes, so
+an overlapping request cannot turn a direct match into a context-only record.
+The original hit positions determine source lines and selected table rows.
+
+```mermaid
+flowchart LR
+    hits["Accepted hits"] --> sections["Immediate sections"]
+    hits --> address["Block, heading and document"]
+    sections --> forward["Outgoing declarations"]
+    address --> reverse["Incoming index"]
+    forward --> targets["Destination spans"]
+    reverse --> callers["Citing blocks"]
+    targets -->|next hop| forward
+    callers -->|next hop| reverse
+    hits --> merge["Merge source ranges"]
+    targets --> merge
+    callers --> merge
+    merge --> units["Neighbors and local footnotes"]
+```
+
+`context/traversal.rs` walks two ordered frontiers breadth first. Forwards,
+the first hop uses the immediate section. Later hops use binary searches
+over references in the retrieved span. A destination is keyed by document
+and optional block, so explicit labels and generated anchors can coincide.
+Backwards, each block contributes its definitions, heading and document to
+the incoming index lookup. Each target is expanded once. Several edges from
+one table can select different rows while charging one citing block.
+
+Both directions share a per-root visit budget with outgoing links first at
+each depth. An empty frontier ends traversal even for very large limits.
+The renderer keeps the original path and line of the adjacent hop. All of
+this runs against one immutable workspace snapshot without reading files.
+
+## Direct navigation
+
+`Workspace::outline` walks the generated heading definitions in inventory
+order. Each heading contributes one entry regardless of how many labels name
+it. The original Markdown rank and the parent chain are both available.
+
+`Workspace::locate` resolves a document, a local fragment or inclusive line
+bounds against the current facts. A location borrows the workspace, so a
+refresh cannot invalidate its byte offsets while it is in use. The CLI splits
+the path from the selector before discovery. Fragment lookup uses the same
+label-before-slug precedence as Markdown links. Outgoing references are
+selected by their source offsets. Incoming references come from the reverse
+index for the selected definitions, sorted by origin. Neither operation runs
+a regex search or opens a link destination.
 
 ## Salsa and persistence
 

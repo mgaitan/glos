@@ -29,6 +29,8 @@ pub(crate) struct Graph {
     pub duplicates: Vec<Target>,
 }
 
+pub(crate) const FRAGMENT_NAMESPACES: [Namespace; 2] = [Namespace::Label, Namespace::Anchor];
+
 type Symbols = BTreeMap<(Option<DocId>, Namespace, String), Vec<Target>>;
 
 impl Graph {
@@ -158,8 +160,8 @@ fn resolve_one(
         });
     }
     lookup(
-        symbols
-            .get(&(Some(dest), Namespace::Label, anchor.to_owned()))
-            .or_else(|| symbols.get(&(Some(dest), Namespace::Anchor, anchor.to_owned()))),
+        FRAGMENT_NAMESPACES
+            .into_iter()
+            .find_map(|ns| symbols.get(&(Some(dest), ns, anchor.to_owned()))),
     )
 }

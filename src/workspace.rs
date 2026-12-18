@@ -316,6 +316,13 @@ mod tests {
             assert_eq!(incremental.facts(i), clean.facts(i));
         }
         assert_eq!(incremental.graph(), clean.graph());
+        assert!(incremental.outline(|_| true).eq(clean.outline(|_| true)));
+        for path in clean.paths() {
+            let a = incremental.locate(path, crate::Selector::Document).unwrap();
+            let b = clean.locate(path, crate::Selector::Document).unwrap();
+            assert_eq!(a.links(), b.links());
+            assert_eq!(a.backlinks(), b.backlinks());
+        }
         assert_eq!(incremental.diagnostics(), clean.diagnostics());
         let q = Query::new(
             &["See|Storage|Android".into()],
@@ -327,6 +334,7 @@ mod tests {
         let expand = Expansion {
             refs: true,
             backrefs: true,
+            ..Expansion::default()
         };
         let a = incremental.search(&q, |_| true).unwrap();
         let b = clean.search(&q, |_| true).unwrap();

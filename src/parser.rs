@@ -46,10 +46,28 @@ pub(crate) enum Kind {
     Table(Vec<Row>),
     Footnote,
     Directive,
+    Warning,
     Label,
     Item,
     Blank,
     Other,
+}
+
+impl Kind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Heading { .. } => "heading",
+            Kind::Paragraph => "paragraph",
+            Kind::Table(_) => "table_row",
+            Kind::Code => "code_block",
+            Kind::Directive => "directive",
+            Kind::Warning => "warning",
+            Kind::Footnote => "footnote",
+            Kind::Label => "target",
+            Kind::Item => "list_item",
+            Kind::Blank | Kind::Other => "block",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,7 +276,11 @@ pub(crate) fn parse(text: &str, flavor: Flavor) -> Facts {
             K::HEADING => {
                 let h = Heading::cast(node.clone()).unwrap();
                 let level = h.level();
-                let title = h.text();
+                // Panache's plain text accessor also includes link destinations.
+                let title = h
+                    .content()
+                    .map(|c| c.vitepress_anchor_text(false))
+                    .unwrap_or_default();
                 while let Some(&(rank, prior)) = stack.last() {
                     if rank < level {
                         break;
@@ -324,7 +346,22 @@ pub(crate) fn parse(text: &str, flavor: Flavor) -> Facts {
                     })
                     .collect(),
             ),
-            K::MYST_DIRECTIVE => Kind::Directive,
+            K::MYST_DIRECTIVE => {
+                let directive = MystDirective::cast(node.clone()).unwrap();
+                if directive.is_code() {
+                    Kind::Code
+                } else if directive.name().as_deref() == Some("warning") {
+                    Kind::Warning
+                } else {
+                    Kind::Directive
+                }
+            }
+            K::BLOCK_QUOTE
+                if node.children().find_map(Alert::cast).and_then(|a| a.kind())
+                    == Some(AlertKind::Warning) =>
+            {
+                Kind::Warning
+            }
             K::CODE_BLOCK => Kind::Code,
             K::PARAGRAPH => Kind::Paragraph,
             K::BLANK_LINE => Kind::Blank,

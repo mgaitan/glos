@@ -3,11 +3,13 @@ mod cache;
 mod context;
 mod db;
 mod graph;
+mod navigation;
 mod parser;
 mod search;
 mod workspace;
 
-pub use context::{Context, Expansion, Scope};
+pub use context::{Context, ContextSize, Expansion, Scope};
+pub use navigation::{Heading, Link, Location, Selector};
 pub use parser::{Flavor, Span};
-pub use search::{Case, Query, SearchLine};
+pub use search::{Case, Query, SearchKind, SearchLine};
 pub use workspace::{Options, Stats, Workspace};

@@ -1,7 +1,7 @@
 # Deferred issues
 
-These are independent proposals for later releases. The examples describe
-future interfaces. None of these switches is part of the MVP.
+These issues originated as independent proposals for later releases.
+Entries marked as implemented link to their current documentation.
 
 ## [01 — Token-aware context budgeting](https://github.com/mgaitan/glos/issues/1)
 
@@ -16,9 +16,7 @@ a fence or row, and handles an oversized unit deterministically.
 
 ## [02 — Multi-hop reference traversal](https://github.com/mgaitan/glos/issues/2)
 
-A direct destination may defer an exception to another page. Allow
-`glos storage --refs --depth 2` with relationship priorities, visit limits
-and graph depth independent of filesystem recursion.
+**Implemented.** See [Follow more than one link](../README.md#follow-more-than-one-link).
 
 **Acceptance criteria** — Cycles terminate, repeated targets appear once and
 depth one preserves current results.
@@ -27,8 +25,7 @@ depth one preserves current results.
 
 ## [03 — Semantic context units](https://github.com/mgaitan/glos/issues/3)
 
-Readers sometimes need neighboring prose. Support `-C 2p`, `-B 1p` and
-`-A 2b` for paragraphs and blocks.
+**Implemented.** See [Neighboring paragraphs and blocks](../README.md#neighboring-paragraphs-and-blocks).
 
 **Acceptance criteria** — Unit windows preserve block boundaries and numeric
 arguments retain their current line behavior.
@@ -37,9 +34,7 @@ arguments retain their current line behavior.
 
 ## [04 — Structural search filters](https://github.com/mgaitan/glos/issues/4)
 
-Code examples and prose often share terms. Restrict hits with
-`glos storage --kind paragraph` or heading, table, code, footnote and warning
-filters.
+**Implemented.** See [Filter by block type](../README.md#filter-by-block-type).
 
 **Acceptance criteria** — Only requested kinds produce hits and their
 structural dependencies remain readable.
@@ -70,9 +65,8 @@ missing or inherited values have tested behavior.
 
 ## [07 — Document navigation operations](https://github.com/mgaitan/glos/issues/7)
 
-A known location should be directly readable. Explore `--outline manual.md`,
-`--inspect manual.md#setup`, `--read manual.md:42-57`, `--links` and
-`--backlinks` with path, fragment and line locators.
+**Implemented.** See [Navigate without a search pattern](../README.md#navigate-without-a-search-pattern)
+for heading trees, inspection, direct reading and link navigation.
 
 **Acceptance criteria** — Locators resolve deterministically, ranges carry
 provenance and ambiguous or invalid locations are reported.

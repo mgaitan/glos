@@ -410,3 +410,501 @@ fn a_valid_checksum_does_not_authorize_invalid_ranges() {
         "{err}"
     );
 }
+
+#[test]
+fn outline_uses_heading_parents_and_source_order() {
+    let out = fixture("myst", &["--outline", "-n", "mobile.md", "guide.md"]);
+    assert_eq!(
+        out,
+        "guide.md
+  Guía práctica (L1)
+    Conexión (L3)
+    Conexión (L19)
+mobile.md
+  Installation (L1)
+    Mobile devices (L3)
+      Requirements (L5)
+      Uninstallation (L16)
+"
+    );
+    let headings = records(&fixture("myst", &["--outline", "-g", "guide.md", "--json"]));
+    assert_eq!(headings.len(), 3);
+    assert_eq!(
+        headings[2],
+        serde_json::json!({
+            "type":"heading","path":"guide.md","line":19,"level":3,"title":"Conexión",
+            "anchor":"conexión-1","breadcrumbs":["Guía práctica","Conexión"]
+        })
+    );
+    assert_eq!(
+        fixture("commonmark", &["--outline"]),
+        "unicode.md\n  Title\n"
+    );
+    let root = tempdir().unwrap();
+    fs::write(
+        root.path().join("a.md"),
+        "# [**Start** here](https://example.org)\n\n```\n## Hidden\n```\n",
+    )
+    .unwrap();
+    let out = run(root.path(), &["--outline"], 0).0;
+    assert_eq!(out, "a.md\n  Start here\n");
+    run(root.path(), &["--inspect", "a.md#start-here"], 0);
+}
+
+#[test]
+fn navigation_reads_exact_lines_fragments_and_documents() {
+    let section = fixture("myst", &["--read", "mobile.md#mobile-devices"]);
+    let source = include_str!("../fixtures/myst/mobile.md");
+    assert_eq!(
+        section,
+        format!(
+            "mobile.md:3-18\n\n{}",
+            &source[source.find("## Mobile").unwrap()..]
+        )
+    );
+    assert_eq!(
+        fixture("myst", &["--read", "mobile.md:11"]),
+        "mobile.md:11\n\n| Android  | 12      | 4 GB   |\n"
+    );
+    let read = records(&fixture(
+        "commonmark",
+        &["--read", "unicode.md:4-5", "--json"],
+    ));
+    assert_eq!(
+        read[0],
+        serde_json::json!({
+            "type":"read","path":"unicode.md","line":4,"end_line":5,
+            "start_byte":16,"end_byte":41,"kind":"lines","breadcrumbs":["Title"],
+            "markdown":"Café **caliente**\r\ny té"
+        })
+    );
+    assert_eq!(
+        fixture("commonmark", &["--read", "unicode.md:4"]),
+        "unicode.md:4\n\nCafé **caliente**\r\n"
+    );
+    let full = records(&fixture("myst", &["--read", "mobile.md", "--json"]));
+    assert_eq!(full[0]["markdown"], source);
+    assert_eq!(full[0]["kind"], "document");
+    assert_eq!(
+        fixture("myst", &["--inspect", "mobile.md#requirements"]),
+        "mobile.md:5-15  section  (bytes 35..265)\nInstallation › Mobile devices › Requirements\n#requirements\nLinks 1  Backlinks 1\n"
+    );
+    let meta = records(&fixture(
+        "myst",
+        &["--inspect", "security.md#special-permissions", "--json"],
+    ));
+    assert_eq!(
+        meta[0]["anchors"],
+        serde_json::json!(["special-permissions"])
+    );
+    assert_eq!(meta[0]["backlinks"], 2);
+    assert_eq!(meta[0]["line"], 2);
+    let second = fixture("myst", &["--read", "guide.md#conexión-1"]);
+    assert!(second.contains("[Anterior]") && !second.contains("Administrador"));
+}
+
+#[test]
+fn links_preserve_origins_and_backlinks_follow_aliases() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("a.md"),"# From\n\n[whole](b.md)\n\n{ref}`label` and [heading](b.md#topic).\n\n[missing](b.md#gone) [web](https://example.org) {py:func}`unknown`\n\n[child](b.md#child)").unwrap();
+    fs::write(
+        root.join("b.md"),
+        "(label)=\n# Topic\n\nA paragraph.\n\n## Child",
+    )
+    .unwrap();
+    let links = records(&run(root, &["--links", "a.md#from", "--json"], 0).0);
+    assert_eq!(links.len(), 7);
+    assert_eq!(
+        links[0]["destination"],
+        serde_json::json!({"path":"b.md","line":1})
+    );
+    assert_eq!(
+        links[1]["destination"],
+        serde_json::json!({"path":"b.md","line":2})
+    );
+    assert_eq!(links[3]["status"], "missing");
+    assert_eq!(links[4]["status"], "external");
+    assert_eq!(links[5]["status"], "unsupported");
+    let out = "a.md:5  {ref}`label` → b.md:2\na.md:5  [heading](b.md#topic) → b.md:2\n";
+    for args in [
+        ["--backlinks", "b.md#topic"],
+        ["--backlinks", "b.md#label"],
+        ["--backlinks", "b.md:1-2"],
+        ["--links", "a.md:5"],
+    ] {
+        assert_eq!(run(root, &args, 0).0, out);
+    }
+    let incoming = records(&run(root, &["--backlinks", "b.md", "--json"], 0).0);
+    assert_eq!(incoming.len(), 4);
+    assert_eq!(incoming[3]["line"], 9);
+    assert_eq!(incoming[3]["type"], "backlink");
+    assert_eq!(run(root, &["--links", "b.md"], 1).0, "");
+    assert_eq!(
+        fixture("myst", &["--backlinks", "platforms.md:7"]),
+        "platforms.md:3  [^android] → platforms.md:7\n"
+    );
+}
+
+#[test]
+fn navigation_reports_invalid_and_ambiguous_locators() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("a.md"), "(same)=\n# First\n\n(same)=\n# Second\n").unwrap();
+    fs::write(root.join("empty.md"), "").unwrap();
+    for loc in [
+        "a.md:0",
+        "a.md:4-2",
+        "a.md:2-6",
+        "a.md:3-",
+        "a.md:-1",
+        "a.md:xyz",
+        "a.md#",
+        "a.md#absent",
+        "missing.md",
+        "empty.md:1",
+        ".",
+    ] {
+        let (out, err) = run(root, &["--read", loc], 2);
+        assert!(out.is_empty() && !err.is_empty(), "{loc}");
+    }
+    assert!(
+        run(root, &["--inspect", "a.md#same"], 2)
+            .1
+            .contains("ambiguous fragment")
+    );
+    for args in [
+        &["--read"][..],
+        &["--inspect", "a.md", "empty.md"],
+        &["--outline", "--links", "a.md"],
+        &["--read", "-e", "test"],
+        &["--outline", "-C1"],
+    ] {
+        run(root, args, 2);
+    }
+    run(root, &["--outline", "empty.md"], 1);
+    assert_eq!(
+        records(&run(root, &["--read", "empty.md", "--json"], 0).0)[0]["markdown"],
+        ""
+    );
+}
+
+#[test]
+fn navigation_refresh_matches_cold_output_across_processes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("from.md"), "# Start\n\nSee {ref}`target`.").unwrap();
+    let dest = root.join("to.md");
+    let original = "(target)=\n# Topic\n\nStorage";
+    fs::write(&dest, original).unwrap();
+    let check = |parsed: usize, selector: &str, status: i32| {
+        let (out, stats) = run(
+            root,
+            &["--backlinks", selector, "--json", "--stats"],
+            status,
+        );
+        assert!(
+            stats.contains(&format!("Parsed {parsed}  Reused {}", 2 - parsed)),
+            "{stats}"
+        );
+        assert_eq!(
+            out,
+            run(
+                root,
+                &["--backlinks", selector, "--json", "--no-cache"],
+                status
+            )
+            .0
+        );
+        for args in [
+            vec!["--outline"],
+            vec!["--inspect", selector],
+            vec!["--read", selector],
+            vec!["--links", "from.md"],
+        ] {
+            let mut cmd = args;
+            cmd.push("--json");
+            let warm = run(root, &cmd, 0).0;
+            cmd.push("--no-cache");
+            assert_eq!(warm, run(root, &cmd, 0).0);
+        }
+        out
+    };
+    check(2, "to.md#topic", 0);
+    check(0, "to.md#topic", 0);
+    fs::write(&dest, format!("Preface\n\n{original}")).unwrap();
+    assert_eq!(
+        records(&check(1, "to.md#topic", 0))[0]["destination"]["line"],
+        4
+    );
+    fs::write(&dest, original.replace("target", "other")).unwrap();
+    check(1, "to.md#topic", 1);
+    fs::write(&dest, original).unwrap();
+    check(1, "to.md#topic", 0);
+}
+
+#[test]
+fn locators_preserve_hashes_in_paths_and_colons_in_labels() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("guide#2.md"), "(api:v2)=\n# Version two\n").unwrap();
+    for value in ["guide#2.md:2", "guide#2.md#api:v2"] {
+        assert_eq!(
+            run(root, &["--read", value], 0).0,
+            "guide#2.md:2\n\n# Version two\n"
+        );
+    }
+    assert_eq!(
+        run(root, &["--read", "guide#2.md"], 0).0,
+        "guide#2.md:1-2\n\n(api:v2)=\n# Version two\n"
+    );
+}
+
+#[test]
+fn structural_context_counts_whole_units_within_the_section() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("manual.md"), "# Earlier\n\nOutside\n\n# Start\n\nFirst\ncontinued\n\n```rust\nopaque\n```\n\nNeedle\n\n- list item\n\n| Key |\n| --- |\n| Value |\n\nLast.[^n]\n\n## Next\n\nUnrelated\n\n[^n]: Source").unwrap();
+    let out = run(root, &["Needle", "-B1p", "-A2b"], 0).0;
+    assert_eq!(
+        out,
+        "## Start\n\nmanual.md:14\n\nFirst\ncontinued\n\nNeedle\n\n- list item\n\n| Key |\n| --- |\n| Value |\n\n"
+    );
+    let out = run(root, &["Needle", "-C", "20p", "--json"], 0).0;
+    let rows = records(&out);
+    assert_eq!(
+        rows[0]["markdown"],
+        "First\ncontinued\n\nNeedle\n\nLast.[^n]\n\n[^n]: Source"
+    );
+    assert_eq!(rows[0]["line"], 14);
+    let out = run(root, &["Needle|First", "-C1b"], 0).0;
+    assert_eq!(out.matches("```rust\nopaque\n```").count(), 1);
+    assert!(!out.contains("Outside"));
+    assert_eq!(
+        run(root, &["Needle", "-C0p"], 0).0,
+        run(root, &["Needle"], 0).0
+    );
+    assert_eq!(run(root, &["Needle", "-C0", "manual.md"], 0).0, "Needle\n");
+    assert!(!run(root, &["Start", "-C1b"], 0).0.contains("opaque"));
+    run(root, &["Needle", "-A1b", "-B2"], 2);
+    run(root, &["Needle", "-C3x"], 2);
+    fs::write(
+        root.join("label.md"),
+        "Earlier.\n\n(start)=\n# Intro\n\nOne.\n\nTwo.\n\nThree.",
+    )
+    .unwrap();
+    assert_eq!(
+        run(root, &["start", "label.md", "-C2p"], 0).0,
+        "label.md:3\n\n(start)=\n# Intro\n\nOne.\n\nTwo.\n\n"
+    );
+    let table = fixture("myst", &["Android", "-C1p", "mobile.md"]);
+    assert_eq!(table.matches("Devices must").count(), 1);
+    assert!(table.contains("|----------|---------|--------|\n| Android"));
+    assert!(table.contains("special-permissions") && !table.contains("iOS"));
+}
+
+#[test]
+fn breadth_first_links_preserve_one_hop_and_terminate_on_cycles() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("nested/pages")).unwrap();
+    fs::write(
+        root.join("a.md"),
+        "# Start\n\nprobe\n\n[Left](b.md#left) {ref}`alias` [Right](c.md)\n\n## Other\n\nUnrelated",
+    )
+    .unwrap();
+    fs::write(root.join("b.md"), "(alias)=\n# Left\n\nLeft branch [exception](nested/pages/d.md)\n\n# Sibling\n\n[skip](e.md)").unwrap();
+    fs::write(
+        root.join("c.md"),
+        "# Right\n\nRight branch [also](nested/pages/d.md)",
+    )
+    .unwrap();
+    fs::write(
+        root.join("nested/pages/d.md"),
+        "# Exception\n\nRare detail [loop](../../a.md)",
+    )
+    .unwrap();
+    fs::write(root.join("e.md"), "# Sibling only").unwrap();
+    let search = |args: &[&str]| run(root, &[&["probe", "a.md"][..], args].concat(), 0).0;
+    let direct = search(&["--refs"]);
+    assert_eq!(direct, search(&["--refs", "--depth", "1"]));
+    assert!(direct.contains("Left branch") && direct.contains("Right branch"));
+    assert!(!direct.contains("Rare detail"));
+    assert_eq!(search(&["--refs", "--depth", "0"]), search(&[]));
+    let two = search(&["--refs", "--depth", "2"]);
+    assert_eq!(two.matches("Rare detail").count(), 1);
+    assert!(two.contains("Referenced from b.md:4"));
+    assert!(!two.contains("Sibling"));
+    assert_eq!(two, search(&["--refs", "--depth", "1000000"]));
+    assert_eq!(
+        direct,
+        search(&["--refs", "--depth", "3", "--max-visits", "2"])
+    );
+    let one = search(&["--refs", "--backrefs", "--max-visits", "1"]);
+    assert!(
+        one.contains("Left branch")
+            && !one.contains("Right branch")
+            && !one.contains("Rare detail")
+    );
+    let callers = search(&["--backrefs", "--depth", "2"]);
+    assert!(
+        callers.contains("Rare detail")
+            && callers.contains("Left branch")
+            && callers.contains("Right branch")
+    );
+    assert!(!callers.contains("Sibling"));
+    let both = search(&["--backrefs", "--refs", "--depth", "999"]);
+    assert_eq!(both.matches("Rare detail").count(), 1);
+    assert_eq!(both.matches("probe").count(), 1);
+    assert_eq!(search(&["--backrefs", "--max-visits", "0"]), search(&[]));
+    run(root, &["probe", "--depth", "2"], 2);
+    run(root, &["probe", "--max-visits", "1"], 2);
+}
+
+#[test]
+fn later_hops_follow_current_links_after_an_edit() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("a.md"), "probe [next](b.md)").unwrap();
+    fs::write(root.join("b.md"), "See {ref}`missing`").unwrap();
+    fs::write(root.join("c.md"), "(last)=\n# End\n\nFinal detail").unwrap();
+    let args = ["probe", "--refs", "--depth", "2", "--json", "--stats"];
+    assert!(!run(root, &args, 0).0.contains("Final detail"));
+    fs::write(root.join("b.md"), "See {ref}`last`").unwrap();
+    let (out, stats) = run(root, &args, 0);
+    assert!(stats.contains("Parsed 1  Reused 2"));
+    assert!(run(root, &args, 0).1.contains("Parsed 0  Reused 3"));
+    assert_eq!(out, run(root, &[&args[..], &["--no-cache"]].concat(), 0).0);
+    let rows = records(&out);
+    assert_eq!(rows[2]["via"]["path"], "b.md");
+    assert!(
+        rows[2]["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Final detail")
+    );
+}
+
+#[test]
+fn kinds_filter_occurrences_and_keep_their_dependencies() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("a.md"), "# shared title\n\nshared prose.[^n]\n\n| Name |\n| --- |\n| shared cell |\n| skip |\n\n```rust\nshared code\n```\n\n:::{warning}\nshared warning\n:::\n\n:::{note}\nshared note\n:::\n\n[^n]: shared footnote\n").unwrap();
+    let search = |kind| {
+        let rows = records(&run(root, &["shared", "--kind", kind, "--json"], 0).0);
+        assert_eq!(rows.len(), 1, "{kind}");
+        assert_eq!(rows[0]["matches"].as_array().unwrap().len(), 1, "{kind}");
+        rows[0]["markdown"].as_str().unwrap().to_owned()
+    };
+    assert!(search("heading").starts_with("# shared title\n\nshared prose."));
+    assert_eq!(
+        search("paragraph"),
+        "shared prose.[^n]\n\n[^n]: shared footnote"
+    );
+    assert_eq!(
+        search("footnote"),
+        "[^n]: shared footnote\n\nshared prose.[^n]"
+    );
+    assert_eq!(search("table"), "| Name |\n| --- |\n| shared cell |");
+    assert_eq!(search("code"), "```rust\nshared code\n```");
+    assert_eq!(search("warning"), ":::{warning}\nshared warning\n:::");
+    assert_eq!(
+        run(
+            root,
+            &["shared", "--kind", "heading", "--kind", "code", "-c"],
+            0
+        )
+        .0,
+        "a.md:2\n"
+    );
+    run(root, &["warning", "--kind", "paragraph"], 1);
+    run(root, &["shared", "--kind", "unknown"], 2);
+    run(root, &["--outline", "--kind", "code"], 2);
+    let out = fixture(
+        "myst",
+        &[
+            "Android",
+            "mobile.md",
+            "--kind",
+            "table",
+            "--refs",
+            "--depth",
+            "2",
+            "-B1p",
+        ],
+    );
+    assert!(out.contains("Devices must") && out.contains("Storage access"));
+    assert!(!out.contains("iOS"));
+}
+
+#[test]
+fn filtered_line_context_and_limits_use_only_accepted_hits() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("a.md"),
+        "# term\r\n\r\nterm term\r\nterm again\r\n\r\n## term\r\n\r\nterm last",
+    )
+    .unwrap();
+    fs::write(root.join("b.md"), "# term").unwrap();
+    let args = ["term", "--kind", "paragraph"];
+    let search = |extra: &[&str]| run(root, &[&args[..], extra].concat(), 0);
+    assert_eq!(search(&["-c"]).0, "a.md:3\n");
+    assert_eq!(search(&["-l"]).0, "a.md\n");
+    let (out, stats) = search(&["-m1", "-nC2", "a.md", "--stats"]);
+    assert_eq!(
+        out,
+        "1-# term\r\n2-\r\n3:term term\r\n4-term again\r\n5-\r\n"
+    );
+    assert!(stats.contains("Matches 2"));
+    let lines = records(&search(&["-C2", "--json"]).0);
+    assert_eq!(lines.len(), 8);
+    for (i, l) in lines.iter().enumerate() {
+        assert_eq!(l["line"], i + 1);
+        assert_eq!(
+            l["type"],
+            if matches!(i + 1, 3 | 4 | 8) {
+                "match"
+            } else {
+                "context_line"
+            }
+        );
+    }
+    assert_eq!(
+        search(&["-m1", "--json"]).0,
+        search(&["-m1", "--json", "--no-cache"]).0
+    );
+}
+
+#[test]
+fn warning_and_code_filters_follow_parser_profiles() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("a.md");
+    fs::write(
+        &path,
+        "```{warning}\nCafé\n```\n\n```{code-block} rust\nCafé\n```",
+    )
+    .unwrap();
+    assert!(
+        run(root, &["Café", "--kind", "warning"], 0)
+            .0
+            .contains("{warning}")
+    );
+    assert!(
+        run(root, &["Café", "--kind", "code"], 0)
+            .0
+            .contains("{code-block}")
+    );
+    fs::write(&path, "> [!WARNING]\n> Café\n\n> [!NOTE]\n> skip").unwrap();
+    let args = ["Café", "--kind", "warning", "--flavor", "gfm", "--stats"];
+    let (out, stats) = run(root, &args, 0);
+    assert!(out.contains("> [!WARNING]\n> Café") && !out.contains("skip"));
+    assert!(stats.contains("Parsed 1  Reused 0"));
+    assert!(run(root, &args, 0).1.contains("Parsed 0  Reused 1"));
+    run(
+        root,
+        &["Café", "--kind", "warning", "--flavor", "commonmark"],
+        1,
+    );
+}
